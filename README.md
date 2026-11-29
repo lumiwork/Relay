@@ -1,0 +1,75 @@
+# Relay
+
+Relay is a Windows CLI and desktop application for interactive SSH sessions and operations on Google Workspace, GitHub, and ElevenLabs accounts.
+It is mainly used for another work in progress application named Pegasus AI©.
+Feel free to use in any case
+
+## Requirements
+
+- Windows with Python 3 and Tk for running from source.
+- Windows OpenSSH Client for SSH.
+- The official [GitHub CLI](https://github.com/cli/cli/releases) and [ElevenLabs CLI](https://github.com/elevenlabs/cli/releases) Windows binaries for those connectors. Place them in `vendor/` as `gh.exe` and `elevenlabs.exe`.
+
+## Run from source
+
+```powershell
+python relay.py --help
+python relay.py desktop
+python relay.py profiles
+```
+
+### SSH
+
+```powershell
+python relay.py ssh-add my-server server.example.com myuser --port 22
+python relay.py ssh my-server
+```
+
+Check the server's host-key fingerprint before accepting it on the first connection. Enter your password at the OpenSSH prompt. Type `exit` to disconnect. Relay saves the address, username, and port.
+
+### Google
+
+In your own Google Cloud project, enable the APIs you intend to use and configure the OAuth consent screen. Create a **Desktop app** OAuth client. Save the downloaded JSON beside `relay.py` as `relay_google_client.json`. For a built EXE, place the file beside `relay.exe`. This file is ignored by Git.
+
+```powershell
+python relay.py google gmail
+python relay.py google drive
+```
+
+Choose your account and review the permissions in your browser. The CLI also supports `calendar`, `docs`, `sheets`, and `slides`. See [Google's desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
+
+### GitHub and ElevenLabs
+
+```powershell
+python relay.py login github
+python relay.py login elevenlabs
+```
+
+GitHub displays a one-time code for its authorization page. ElevenLabs opens its sign-in page and lets you choose a workspace. Features depend on the permissions granted and the workspace plan.
+
+### Run operations
+
+```powershell
+python relay.py api drive GET '/drive/v3/files/FILE_ID?alt=media'
+python relay.py api github GET '/user/repos'
+python relay.py eleven elevenlabs voices search
+python relay.py activity
+```
+
+Actions return a job ID and status. Results are saved under `%LOCALAPPDATA%/Relay/Transfers/<job-id>/result`. Place request bodies in the Transfers folder and pass the filename with `--body`.
+
+## Build one Windows executable
+
+Populate `vendor/` with both official helper executables. In PowerShell, run:
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --onefile --console --name relay --add-data 'assets;assets' --add-data 'vendor;vendor' relay.py
+.\dist\relay.exe --help
+```
+
+The command produces `dist/relay.exe`. Run `relay.exe desktop` to open the desktop interface. The build reads Google OAuth configuration from a separate file supplied by the user.
+
+## Third-party assets
+
+Connector logos are sourced from [Simple Icons](https://simpleicons.org/). The licenses for the optional vendor CLI binaries are in `vendor/`.
