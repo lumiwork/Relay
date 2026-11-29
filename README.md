@@ -58,6 +58,33 @@ python relay.py activity
 
 Actions return a job ID and status. Results are saved under `%LOCALAPPDATA%/Relay/Transfers/<job-id>/result`. Place request bodies in the Transfers folder and pass the filename with `--body`.
 
+## Use Relay with an AI
+
+Open the desktop app with `.\relay.exe desktop` or `python relay.py desktop`. Click **Copy AI prompt** at the bottom and paste the result into an assistant with local terminal access. The button fills in the CLI path for your installation.
+
+You can also copy this template and replace the example path:
+
+```text
+Use Relay on my Windows PC for the tasks I request. In PowerShell, start by running:
+& 'C:\path\to\relay.exe' --help
+& 'C:\path\to\relay.exe' profiles
+
+Use only the saved profile and permissions needed for the task.
+- Google Workspace and GitHub: use api PROFILE METHOD /relative/api/path.
+- ElevenLabs: use eleven PROFILE RESOURCE OPERATION. Use --body FILE for JSON
+  input and --params FILE for path or query parameters.
+- SSH: use ssh PROFILE to open an interactive OpenSSH shell. I verify the host
+  fingerprint and enter the password. Existing SFTP profiles support list,
+  mkdir, upload, and download.
+
+Place input files in %LOCALAPPDATA%\Relay\Transfers. API actions return a job
+ID and status. Use activity to check jobs. Results are saved locally in
+Transfers\<job-id>\result. Read a result only when I ask you to inspect it.
+
+I complete browser sign-in and consent. Keep passwords, tokens, and keys out of chat.
+```
+
+
 ## Build one Windows executable
 
 Populate `vendor/` with both official helper executables. In PowerShell, run:
