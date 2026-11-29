@@ -5,6 +5,7 @@ import base64
 from contextlib import closing, contextmanager
 import ctypes
 from ctypes import wintypes
+from getpass import getpass
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -154,7 +155,13 @@ def openssh(program):
                / "System32" / "OpenSSH" / f"{program}.exe")
 
 
-def ssh_password_profile(name, address, username, port=22):
+def validate_ssh_password(password):
+    if not password or any(c in password for c in ("\x00", "\r", "\n")) or len(password.encode("utf-8")) > 1024:
+        raise RelayError("Enter a password between 1 and 1024 bytes on a single line.")
+
+
+def ssh_password_profile(name, address, username, port=22, *, password):
+    validate_ssh_password(password)
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", username) or not 1 <= port <= 65535:
         raise RelayError("Enter a valid SSH username and port.")
     address = address.strip().removeprefix("[").removesuffix("]")
@@ -168,7 +175,19 @@ def ssh_password_profile(name, address, username, port=22):
     elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", address):
         raise RelayError("Enter a hostname or IP address.")
 
-    save_profile(name, "SSH", address, {"username": username, "port": port})
+    save_profile(name, "SSH", address, {"username": username, "port": port, "password": password})
+
+
+def set_ssh_password(name, password):
+    validate_ssh_password(password)
+    with database() as db:
+        profile = db.execute("SELECT secret FROM profiles WHERE name = ? AND service = 'SSH'", (name,)).fetchone()
+        if profile is None or not profile["secret"]:
+            raise RelayError("Create a direct SSH profile with its server address and username first.")
+        connection = json.loads(protect(profile["secret"], False))
+        connection["password"] = password
+        db.execute("UPDATE profiles SET secret = ? WHERE name = ?",
+                   (protect(json.dumps(connection).encode(), True), name))
 
 
 def ssh_terminal(name, new_window=False):
@@ -176,25 +195,29 @@ def ssh_terminal(name, new_window=False):
         profile = db.execute("SELECT * FROM profiles WHERE name = ? AND service = 'SSH'", (name,)).fetchone()
     if profile is None:
         raise RelayError("Select a saved SSH profile.")
-    argv = [openssh("ssh"), "-oBatchMode=no", "-oStrictHostKeyChecking=ask",
-            "-oClearAllForwardings=yes"]
-    if profile["secret"]:
-        connection = json.loads(protect(profile["secret"], False))
-        argv.extend(("-F", "NUL", "-oPubkeyAuthentication=no",
-                     "-oPreferredAuthentications=keyboard-interactive,password",
-                     "-oHostName=" + profile["target"], "-l", connection["username"],
-                     "-p", str(connection["port"]), "relay-ssh"))
-    else:
-        argv.append(profile["target"])
-    try:
-        if new_window:
-            subprocess.Popen(argv, creationflags=subprocess.CREATE_NEW_CONSOLE)
-            return 0
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
-            raise RelayError("Open SSH in an interactive terminal to enter your password.")
-        return subprocess.run(argv, check=False).returncode
-    except FileNotFoundError as exc:
-        raise RelayError("Install the Windows OpenSSH Client optional feature.") from exc
+    connection = json.loads(protect(profile["secret"], False)) if profile["secret"] else {}
+    if not connection.get("password"):
+        raise RelayError("Set an SSH password before connecting. Use ssh-password PROFILE for a direct SSH profile.")
+    if new_window:
+        launcher = Path(sys.executable)
+        if getattr(sys, "frozen", False):
+            argv = [str(launcher.with_name("relay.exe"))]
+        else:
+            if launcher.name.lower() == "pythonw.exe":
+                launcher = launcher.with_name("python.exe")
+            argv = [str(launcher), __file__]
+        subprocess.Popen([*argv, "ssh", name], creationflags=subprocess.CREATE_NEW_CONSOLE)
+        return 0
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise RelayError("Open SSH in an interactive terminal.")
+    from ssh_console import open_session
+    return open_session(profile["target"], connection)
+
+
+def read_ssh_password():
+    if not sys.stdin.isatty():
+        raise RelayError("Set the password from an interactive terminal or the desktop app.")
+    return getpass("SSH password: ")
 
 
 def google_login(client_file, scopes):
@@ -279,7 +302,10 @@ def api(profile, method, endpoint, body, content_type, destination):
     else:
         token = oauth_token(dict(credential, grant_type="refresh_token"))
         headers["Authorization"] = "Bearer " + token["access_token"]
-    conn = http.client.HTTPSConnection(profile["target"], timeout=90)
+    target = profile["target"]
+    if service == "Google APIs" and target == "calendar.googleapis.com":
+        target = "www.googleapis.com"
+    conn = http.client.HTTPSConnection(target, timeout=90)
     try:
         if body:
             source = transfer_file(body)
@@ -388,11 +414,13 @@ def main():
     sub.add_parser("desktop")
     sub.add_parser("profiles")
     sub.add_parser("activity")
-    ssh_add = sub.add_parser("ssh-add", help="Save the address and username for an SSH connection")
+    ssh_add = sub.add_parser("ssh-add", help="Save the address, username, and password for an SSH connection")
     ssh_add.add_argument("name")
     ssh_add.add_argument("address", help="Server hostname or IP address")
     ssh_add.add_argument("username", help="SSH account name")
     ssh_add.add_argument("--port", type=int, default=22)
+    ssh_password = sub.add_parser("ssh-password", help="Set or update the password on a direct SSH profile")
+    ssh_password.add_argument("name", help="Saved SSH profile")
     ssh = sub.add_parser("ssh", help="Open an interactive SSH terminal")
     ssh.add_argument("name", help="Saved SSH profile")
     google = sub.add_parser("google", help="Sign in to Google in your browser")
@@ -437,7 +465,11 @@ def main():
             print(json.dumps(jobs()))
             return 0
         if args.command == "ssh-add":
-            ssh_password_profile(args.name, args.address, args.username, args.port)
+            ssh_password_profile(args.name, args.address, args.username, args.port, password=read_ssh_password())
+            print(json.dumps({"status": "ok"}))
+            return 0
+        if args.command == "ssh-password":
+            set_ssh_password(args.name, read_ssh_password())
             print(json.dumps({"status": "ok"}))
             return 0
         if args.command == "ssh":

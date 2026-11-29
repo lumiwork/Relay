@@ -10,7 +10,7 @@ from tkinter import messagebox, ttk
 
 from relay import (
     GOOGLE_PROFILES, METHODS, SCOPES, SERVICES, TRANSFERS, eleven_browser_profile, google_login, jobs, profiles,
-    remove_profile, run, save_profile, ssh_password_profile, ssh_terminal,
+    remove_profile, run, save_profile, set_ssh_password, ssh_password_profile, ssh_terminal,
 )
 from browser_login import sign_in
 
@@ -48,7 +48,7 @@ Relay capabilities:
 - Google: Gmail, Drive, Calendar, Docs, Sheets, Slides, and other configured Google APIs. Use `api PROFILE METHOD /relative/api/path` with the provider's documented endpoints and the profile's granted permissions.
 - GitHub: Use `api PROFILE METHOD /relative/api/path` for authorized REST and GraphQL operations.
 - ElevenLabs: Use `eleven PROFILE RESOURCE OPERATION` for browser-connected profiles, for example `eleven elevenlabs voices search`. Use `--body FILE` for a JSON body and `--params FILE` for path or query parameters.
-- SSH: Use `ssh PROFILE` to open a real interactive OpenSSH shell. I enter the password and verify the host fingerprint. Existing SFTP profiles can also list, create directories, upload, and download via `sftp PROFILE ACTION /remote/path`.
+- SSH: Use `ssh PROFILE` to open an interactive shell with a password I preset in Relay. I verify new host fingerprints and set or update the saved password locally. Existing SFTP profiles can list, create directories, upload, and download via `sftp PROFILE ACTION /remote/path`.
 
 Put request bodies or upload files in %LOCALAPPDATA%\\Relay\\Transfers and pass the filename with `--body`. For binary API requests, add `--content-type` if the endpoint requires it. Use `api --help`, `eleven --help`, or `sftp --help` to check the syntax.
 
@@ -172,14 +172,16 @@ def launch():
         address = field(content, "Server address")
         user = field(content, "SSH username")
         port = field(content, "SSH port", "22")
+        password = field(content, "SSH password", secret=True)
 
-        label(content, "Enter your password in the OpenSSH terminal.", 9, MUTED).pack(fill="x", pady=(10, 0))
+        label(content, "Relay saves your password encrypted for this Windows account.", 9, MUTED).pack(fill="x", pady=(10, 0))
 
         def submit():
             profile_name = name.get().strip()
             host = address.get().strip()
             username = user.get().strip()
-            if not profile_name or not host or not username or not port.get().isdigit():
+            saved_password = password.get()
+            if not profile_name or not host or not username or not saved_password or not port.get().isdigit():
                 messagebox.showerror("Relay", "Complete the SSH profile fields.", parent=window)
                 return
             port_number = int(port.get())
@@ -187,7 +189,7 @@ def launch():
             status.set(f"Preparing {profile_name}…")
 
             def task():
-                ssh_password_profile(profile_name, host, username, port_number)
+                ssh_password_profile(profile_name, host, username, port_number, password=saved_password)
 
             def completed(_):
                 refresh()
@@ -361,6 +363,23 @@ def launch():
         else:
             action()
 
+    def update_ssh_password():
+        selection = profile_table.selection()
+        if not selection or profile_table.item(selection[0], "values")[1] != "SSH":
+            status.set("Select an SSH profile.")
+            return
+        name = selection[0]
+        window, content = dialog(f"Set SSH password · {name}")
+        password = field(content, "SSH password", secret=True)
+
+        def submit():
+            value = password.get()
+            window.destroy()
+            background(lambda: set_ssh_password(name, value),
+                       lambda _: status.set(f"Saved SSH password for {name}."))
+
+        button(content, "Save password", submit, True).pack(anchor="e", pady=(18, 0))
+
     def remove():
         selection = profile_table.selection()
         if not selection:
@@ -374,6 +393,7 @@ def launch():
 
     button(profile_bar, "Run action", action, True).pack(side="right")
     button(profile_bar, "Open SSH", open_ssh).pack(side="right", padx=8)
+    button(profile_bar, "Set SSH password", update_ssh_password).pack(side="right")
     button(profile_bar, "Remove profile", remove).pack(side="right", padx=8)
     button(activity_bar, "Open result folder", open_result).pack(side="right")
     button(activity_bar, "Refresh", refresh).pack(side="right", padx=8)

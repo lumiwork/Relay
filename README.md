@@ -7,8 +7,8 @@ Feel free to use in any case
 ## Requirements
 
 - Windows with Python 3 and Tk for running from source.
-- Windows OpenSSH Client for SSH.
-- The official [GitHub CLI](https://github.com/cli/cli/releases) and [ElevenLabs CLI](https://github.com/elevenlabs/cli/releases) Windows binaries for those connectors. Place them in `vendor/` as `gh.exe` and `elevenlabs.exe`.
+- Windows OpenSSH Client for legacy SFTP profiles.
+- The official [GitHub CLI](https://github.com/cli/cli/releases) and [ElevenLabs CLI](https://github.com/elevenlabs/cli/releases) Windows binaries for those connectors. Place them in `vendor/` as `gh.exe` and `elevenlabs.exe`. Place the official [PuTTY Plink](https://www.chiark.greenend.org.uk/~sgtatham/putty/latest.html) binary in the same folder as `plink.exe`.
 
 ## Run from source
 
@@ -25,7 +25,7 @@ python relay.py ssh-add my-server server.example.com myuser --port 22
 python relay.py ssh my-server
 ```
 
-Check the server's host-key fingerprint before accepting it on the first connection. Enter your password at the OpenSSH prompt. Type `exit` to disconnect. Relay saves the address, username, and port.
+Enter your password when `ssh-add` prompts for it. Relay encrypts it for your Windows account and uses it when opening the interactive shell. Verify the server fingerprint before accepting it on the first connection. For an existing direct profile, run `python relay.py ssh-password my-server` or click **Set SSH password** in the desktop app. Type `exit` to disconnect.
 
 ### Google
 
@@ -73,8 +73,8 @@ Use only the saved profile and permissions needed for the task.
 - Google Workspace and GitHub: use api PROFILE METHOD /relative/api/path.
 - ElevenLabs: use eleven PROFILE RESOURCE OPERATION. Use --body FILE for JSON
   input and --params FILE for path or query parameters.
-- SSH: use ssh PROFILE to open an interactive OpenSSH shell. I verify the host
-  fingerprint and enter the password. Existing SFTP profiles support list,
+- SSH: use ssh PROFILE to open an interactive OpenSSH shell. I verify new host fingerprints and
+  preset the password in Relay before connecting. Existing SFTP profiles support list,
   mkdir, upload, and download.
 
 Place input files in %LOCALAPPDATA%\Relay\Transfers. API actions return a job
@@ -87,7 +87,7 @@ I complete browser sign-in and consent. Keep passwords, tokens, and keys out of 
 
 ## Build one Windows executable
 
-Populate `vendor/` with both official helper executables. In PowerShell, run:
+Populate `vendor/` with the three official helper executables. In PowerShell, run:
 
 ```powershell
 python -m pip install pyinstaller
