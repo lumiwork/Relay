@@ -1,0 +1,12 @@
+relay_google_client.json
+client_secret*.json
+.env
+.env.*
+*.exe
+*.spec
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.sqlite*

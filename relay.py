@@ -1,0 +1,495 @@
+"""Relay desktop and command-line connector workspace."""
+
+import argparse
+import base64
+from contextlib import closing, contextmanager
+import ctypes
+from ctypes import wintypes
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import ipaddress
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+import uuid
+import webbrowser
+import sys
+
+
+ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Relay"
+TRANSFERS = ROOT / "Transfers"
+SERVICES = {
+    "SSH": ("OpenSSH", ""),
+    "Gmail": ("Google OAuth", "gmail.googleapis.com"),
+    "Google Drive": ("Google OAuth", "www.googleapis.com"),
+    "Google APIs": ("Google OAuth", ""),
+    "GitHub": ("Browser sign-in", "api.github.com"),
+    "ElevenLabs": ("Browser sign-in", "api.elevenlabs.io"),
+}
+METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+SCOPES = {
+    "Gmail": "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send",
+    "Google Drive": "https://www.googleapis.com/auth/drive",
+}
+GOOGLE_CLIENT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).with_name("relay_google_client.json")
+GOOGLE_PROFILES = {
+    "gmail": ("Gmail", "", SCOPES["Gmail"]),
+    "drive": ("Google Drive", "", SCOPES["Google Drive"]),
+    "calendar": ("Google APIs", "calendar.googleapis.com", "https://www.googleapis.com/auth/calendar"),
+    "docs": ("Google APIs", "docs.googleapis.com", "https://www.googleapis.com/auth/documents"),
+    "sheets": ("Google APIs", "sheets.googleapis.com", "https://www.googleapis.com/auth/spreadsheets"),
+    "slides": ("Google APIs", "slides.googleapis.com", "https://www.googleapis.com/auth/presentations"),
+}
+
+
+class RelayError(Exception):
+    pass
+
+
+@contextmanager
+def database():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(ROOT / "relay.sqlite")) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("""CREATE TABLE IF NOT EXISTS profiles
+            (name TEXT PRIMARY KEY, service TEXT, target TEXT, secret BLOB)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS jobs
+            (id TEXT PRIMARY KEY, profile TEXT, action TEXT, created TEXT, status TEXT, detail TEXT)""")
+        yield db
+
+
+class Blob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def protect(data, encrypt):
+    buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    source = Blob(len(data), buffer)
+    result = Blob()
+    api = ctypes.WinDLL("crypt32", use_last_error=True)
+    operation = api.CryptProtectData if encrypt else api.CryptUnprotectData
+    operation.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    operation.restype = wintypes.BOOL
+    if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise RelayError("Windows could not access the saved credential.")
+    free = ctypes.windll.kernel32.LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free(result.data)
+
+
+def save_profile(name, service, target="", credential=None):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
+        raise RelayError("Use a profile name with letters, numbers, dots, dashes or underscores.")
+    if service == "SSH":
+        if credential is None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,252}", target):
+            raise RelayError("Enter your OpenSSH host alias.")
+    elif service == "Google APIs":
+        if not re.fullmatch(r"(?:[a-z0-9-]+\.)+googleapis\.com", target):
+            raise RelayError("Enter a Google API hostname such as calendar.googleapis.com.")
+        if target in ("oauth2.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com"):
+            raise RelayError("Choose a Google resource API.")
+    else:
+        target = SERVICES[service][1]
+    secret = protect(json.dumps(credential).encode(), True) if credential is not None else None
+    try:
+        with database() as db:
+            db.execute("INSERT INTO profiles VALUES (?, ?, ?, ?)", (name, service, target, secret))
+    except sqlite3.IntegrityError as exc:
+        raise RelayError("That profile name already exists.") from exc
+
+
+def profiles():
+    with database() as db:
+        return [dict(row) for row in db.execute("SELECT name, service, target FROM profiles ORDER BY name")]
+
+
+def remove_profile(name):
+    with database() as db:
+        if not db.execute("DELETE FROM profiles WHERE name = ?", (name,)).rowcount:
+            raise RelayError("Profile does not exist.")
+
+
+def eleven_browser_profile(name):
+    with database() as db:
+        row = db.execute("SELECT secret FROM profiles WHERE name = ? AND service = 'ElevenLabs'", (name,)).fetchone()
+    return bool(row and isinstance(json.loads(protect(row["secret"], False)), dict))
+
+
+def jobs():
+    with database() as db:
+        return [dict(row) for row in db.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT 100")]
+
+
+def oauth_token(fields):
+    conn = http.client.HTTPSConnection("oauth2.googleapis.com", timeout=30)
+    try:
+        conn.request("POST", "/token", urlencode(fields), {
+            "Content-Type": "application/x-www-form-urlencoded",
+        })
+        response = conn.getresponse()
+        payload = response.read(128_000)
+        if response.status != 200:
+            raise RelayError(f"Google rejected the sign-in or refresh (HTTP {response.status}).")
+        return json.loads(payload)
+    finally:
+        conn.close()
+
+
+def openssh(program):
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows"))
+               / "System32" / "OpenSSH" / f"{program}.exe")
+
+
+def ssh_password_profile(name, address, username, port=22):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", username) or not 1 <= port <= 65535:
+        raise RelayError("Enter a valid SSH username and port.")
+    address = address.strip().removeprefix("[").removesuffix("]")
+    if ":" in address:
+        try:
+            address = str(ipaddress.IPv6Address(address))
+        except ValueError as exc:
+            raise RelayError("Enter a valid IPv6 address.") from exc
+        if "%" in address:
+            raise RelayError("Use IPv6 without a network interface suffix.")
+    elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", address):
+        raise RelayError("Enter a hostname or IP address.")
+
+    save_profile(name, "SSH", address, {"username": username, "port": port})
+
+
+def ssh_terminal(name, new_window=False):
+    with database() as db:
+        profile = db.execute("SELECT * FROM profiles WHERE name = ? AND service = 'SSH'", (name,)).fetchone()
+    if profile is None:
+        raise RelayError("Select a saved SSH profile.")
+    argv = [openssh("ssh"), "-oBatchMode=no", "-oStrictHostKeyChecking=ask",
+            "-oClearAllForwardings=yes"]
+    if profile["secret"]:
+        connection = json.loads(protect(profile["secret"], False))
+        argv.extend(("-F", "NUL", "-oPubkeyAuthentication=no",
+                     "-oPreferredAuthentications=keyboard-interactive,password",
+                     "-oHostName=" + profile["target"], "-l", connection["username"],
+                     "-p", str(connection["port"]), "relay-ssh"))
+    else:
+        argv.append(profile["target"])
+    try:
+        if new_window:
+            subprocess.Popen(argv, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            return 0
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise RelayError("Open SSH in an interactive terminal to enter your password.")
+        return subprocess.run(argv, check=False).returncode
+    except FileNotFoundError as exc:
+        raise RelayError("Install the Windows OpenSSH Client optional feature.") from exc
+
+
+def google_login(client_file, scopes):
+    source = Path(client_file) if client_file else GOOGLE_CLIENT
+    try:
+        client = json.loads(source.read_text(encoding="utf-8"))["installed"]
+        identity = {key: client[key] for key in ("client_id", "client_secret")}
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise RelayError("The Google desktop client configuration is missing or invalid.") from exc
+    if not scopes.strip():
+        raise RelayError("Enter the OAuth scopes for this Google API.")
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    result = {}
+
+    class Callback(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            query = parse_qs(parsed.query)
+            valid = parsed.path == "/callback" and query.get("state") == [state]
+            if valid:
+                result.update(query)
+            self.send_response(200 if valid else 400)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Return to Relay to finish signing in." if valid else b"Invalid callback.")
+
+    with HTTPServer(("127.0.0.1", 0), Callback) as server:
+        server.timeout = 1
+        redirect = f"http://127.0.0.1:{server.server_port}/callback"
+        url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+            "client_id": identity["client_id"], "redirect_uri": redirect, "scope": scopes,
+            "response_type": "code", "state": state, "code_challenge": challenge,
+            "code_challenge_method": "S256", "access_type": "offline",
+            "prompt": "select_account consent",
+        })
+        if not webbrowser.open(url):
+            raise RelayError("Relay could not open your browser for Google sign-in.")
+        deadline = time.monotonic() + 180
+        while not result and time.monotonic() < deadline:
+            server.handle_request()
+    if "code" not in result:
+        raise RelayError("Google sign-in was cancelled or timed out.")
+    token = oauth_token(dict(identity, code=result["code"][0], redirect_uri=redirect,
+                             grant_type="authorization_code", code_verifier=verifier))
+    if "refresh_token" not in token:
+        raise RelayError("Google did not grant offline access.")
+    return dict(identity, refresh_token=token["refresh_token"])
+
+
+def transfer_file(name):
+    if not name or not re.fullmatch(r"[\w.-]+", name) or name in (".", ".."):
+        raise RelayError("Choose a single filename from the Transfers folder.")
+    path = TRANSFERS / name
+    if not path.is_file() or path.resolve().parent != TRANSFERS.resolve():
+        raise RelayError("Place the input file in the Transfers folder first.")
+    return path
+
+
+def api(profile, method, endpoint, body, content_type, destination):
+    if method not in METHODS or not endpoint.startswith("/") or endpoint.startswith("//"):
+        raise RelayError("Enter a supported HTTP method and a relative API path beginning with /.")
+    parsed = urlsplit(endpoint)
+    if parsed.netloc or parsed.fragment or any(ord(c) <= 32 or c == "\\" for c in endpoint):
+        raise RelayError("The API path contains unsupported characters.")
+    credential = json.loads(protect(profile["secret"], False))
+    service = profile["service"]
+    headers = {"User-Agent": "Relay/1.0", "Accept": "*/*"}
+    if service == "ElevenLabs":
+        if isinstance(credential, dict):
+            raise RelayError("Use the eleven command for ElevenLabs browser profiles.")
+        headers["xi-api-key"] = credential
+    elif service == "GitHub":
+        if isinstance(credential, dict):
+            from browser_login import github_token
+            credential = github_token(credential)
+        headers["Authorization"] = "Bearer " + credential
+    else:
+        token = oauth_token(dict(credential, grant_type="refresh_token"))
+        headers["Authorization"] = "Bearer " + token["access_token"]
+    conn = http.client.HTTPSConnection(profile["target"], timeout=90)
+    try:
+        if body:
+            source = transfer_file(body)
+            headers["Content-Type"] = content_type or mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+            with source.open("rb") as stream:
+                headers["Content-Length"] = str(os.fstat(stream.fileno()).st_size)
+                conn.request(method, endpoint, stream, headers)
+        else:
+            conn.request(method, endpoint, headers=headers)
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            raise RelayError(f"The API returned HTTP {response.status}.")
+        with destination.open("xb") as output:
+            shutil.copyfileobj(response, output)
+        return f"HTTP {response.status}"
+    finally:
+        conn.close()
+
+
+def sftp(profile, action, remote, body, destination):
+    if not remote.startswith("/") or any(ord(c) < 32 or c in {'\\', '"', '*', '?', '[', ']'} for c in remote):
+        raise RelayError("Enter an absolute remote path without quotes, wildcards, or control characters.")
+    if action == "upload":
+        command = f'put "{transfer_file(body).as_posix()}" "{remote}"'
+    elif action == "download":
+        command = f'get "{remote}" "{destination.as_posix()}"'
+    elif action == "list":
+        command = f'ls -l "{remote}"'
+    elif action == "mkdir":
+        command = f'mkdir "{remote}"'
+    else:
+        raise RelayError("Choose upload, download, list, or mkdir.")
+    output_path = destination if action in ("list", "mkdir", "upload") else destination.with_suffix(".log")
+    argv = [openssh("sftp"), "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oClearAllForwardings=yes", "-b", "-"]
+    if profile["secret"]:
+        connection = json.loads(protect(profile["secret"], False))
+        if "identity" not in connection:
+            raise RelayError("This SSH profile opens an interactive terminal. Select Open SSH.")
+        identity = ROOT / "SSHKeys" / connection["identity"]
+        argv.extend(("-F", "NUL", "-oIdentitiesOnly=yes", "-oPreferredAuthentications=publickey",
+                     "-oHostName=" + profile["target"], "-oUser=" + connection["username"],
+                     "-P", str(connection["port"]), "-i", str(identity), "relay-sftp"))
+    else:
+        argv.append(profile["target"])
+    try:
+        with output_path.open("xb") as output:
+            result = subprocess.run(
+                argv,
+                input=(command + "\n").encode("utf-8"), stdout=output, stderr=subprocess.STDOUT,
+                timeout=300, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+        if result.returncode:
+            raise RelayError("SFTP failed. Check the job log locally for details.")
+    except FileNotFoundError as exc:
+        raise RelayError("Install the Windows OpenSSH Client optional feature.") from exc
+    finally:
+        if action == "download" and destination.exists() and output_path.exists():
+            if "result" in locals() and result.returncode == 0:
+                output_path.unlink()
+    return "SFTP completed"
+
+
+def run(name, action, *, endpoint="", remote="", body=None, content_type=None, eleven=False, params=None):
+    TRANSFERS.mkdir(parents=True, exist_ok=True)
+    with database() as db:
+        profile = db.execute("SELECT * FROM profiles WHERE name = ?", (name,)).fetchone()
+        if profile is None:
+            raise RelayError("Profile does not exist.")
+        job = uuid.uuid4().hex
+        directory = TRANSFERS / job
+        directory.mkdir()
+        destination = directory / "result"
+        db.execute("INSERT INTO jobs VALUES (?, ?, ?, datetime('now'), ?, ?)",
+                   (job, name, action, "running", ""))
+    try:
+        if eleven:
+            if profile["service"] != "ElevenLabs":
+                raise RelayError("Select an ElevenLabs profile.")
+            from browser_login import eleven_action
+            credential = json.loads(protect(profile["secret"], False))
+            if not isinstance(credential, dict):
+                raise RelayError("Reconnect this ElevenLabs profile with browser sign-in.")
+            detail = eleven_action(credential, action, body, destination, params)
+        elif profile["service"] == "SSH":
+            detail = sftp(profile, action, remote, body, destination)
+        else:
+            detail = api(profile, action, endpoint, body, content_type, destination)
+        status = "ok"
+    except RelayError as exc:
+        status, detail = "failed", str(exc)
+    except (OSError, ValueError, KeyError, http.client.HTTPException, subprocess.TimeoutExpired):
+        status, detail = "failed", "The connector failed or timed out."
+    if status == "failed":
+        destination.unlink(missing_ok=True)
+    with database() as db:
+        db.execute("UPDATE jobs SET status = ?, detail = ? WHERE id = ?", (status, detail, job))
+    return {"job": job, "status": status, "detail": detail}
+
+
+def main():
+    sys.modules.setdefault("relay", sys.modules[__name__])
+    parser = argparse.ArgumentParser(prog="relay", description="Run actions on your configured connections.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("desktop")
+    sub.add_parser("profiles")
+    sub.add_parser("activity")
+    ssh_add = sub.add_parser("ssh-add", help="Save the address and username for an SSH connection")
+    ssh_add.add_argument("name")
+    ssh_add.add_argument("address", help="Server hostname or IP address")
+    ssh_add.add_argument("username", help="SSH account name")
+    ssh_add.add_argument("--port", type=int, default=22)
+    ssh = sub.add_parser("ssh", help="Open an interactive SSH terminal")
+    ssh.add_argument("name", help="Saved SSH profile")
+    google = sub.add_parser("google", help="Sign in to Google in your browser")
+    google.add_argument("connector", choices=GOOGLE_PROFILES)
+    google.add_argument("--name", help="Choose a profile name (defaults to the connector)")
+    google.add_argument("--scopes", help="Override the connector's default OAuth scopes")
+    login = sub.add_parser("login", help="Sign in to GitHub or ElevenLabs in your browser")
+    login.add_argument("provider", choices=("github", "elevenlabs"))
+    login.add_argument("--name", help="Choose a profile name (defaults to the provider)")
+    eleven = sub.add_parser("eleven", help="Run an ElevenLabs command using browser sign-in")
+    eleven.add_argument("name", help="Saved ElevenLabs profile")
+    eleven.add_argument("operation", nargs="+", help="Resource and operation, for example voices search")
+    eleven.add_argument("--body", help="JSON input filename in Transfers")
+    eleven.add_argument("--params", help="JSON filename in Transfers for required path or query parameters")
+    add = sub.add_parser("add", help="Set up a connection interactively")
+    add.add_argument("service", choices=SERVICES)
+    add.add_argument("name")
+    add.add_argument("--target", default="")
+    add.add_argument("--oauth-client")
+    add.add_argument("--scopes")
+    request = sub.add_parser("api", help="Run a provider HTTPS API call")
+    request.add_argument("name")
+    request.add_argument("method", choices=METHODS)
+    request.add_argument("endpoint")
+    request.add_argument("--body", help="Input filename in Transfers")
+    request.add_argument("--content-type")
+    file = sub.add_parser("sftp", help="Transfer and manage files on a configured SSH host")
+    file.add_argument("name")
+    file.add_argument("action", choices=("upload", "download", "list", "mkdir"))
+    file.add_argument("remote")
+    file.add_argument("--body", help="Input filename in Transfers for upload")
+    args = parser.parse_args()
+    try:
+        if args.command == "desktop":
+            from desktop import launch
+            launch()
+            return 0
+        if args.command == "profiles":
+            print(json.dumps(profiles()))
+            return 0
+        if args.command == "activity":
+            print(json.dumps(jobs()))
+            return 0
+        if args.command == "ssh-add":
+            ssh_password_profile(args.name, args.address, args.username, args.port)
+            print(json.dumps({"status": "ok"}))
+            return 0
+        if args.command == "ssh":
+            return ssh_terminal(args.name)
+        if args.command == "google":
+            service, target, defaults = GOOGLE_PROFILES[args.connector]
+            name = args.name or args.connector
+            if any(profile["name"] == name for profile in profiles()):
+                raise RelayError("That profile name already exists. Choose another with --name or remove it in Relay.")
+            credential = google_login(None, args.scopes or defaults)
+            save_profile(name, service, target, credential)
+            print(json.dumps({"status": "ok"}))
+            return 0
+        if args.command == "login" or (args.command == "add" and args.service in ("GitHub", "ElevenLabs")):
+            from browser_login import sign_in
+            if args.command == "login":
+                name = args.name or args.provider
+                service = {"github": "GitHub", "elevenlabs": "ElevenLabs"}[args.provider]
+            else:
+                name, service = args.name, args.service
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
+                raise RelayError("Enter a valid profile name.")
+            if any(profile["name"] == name for profile in profiles()):
+                raise RelayError("That profile name already exists. Choose another with --name or remove it in Relay.")
+            credential = sign_in(service, lambda code: print(
+                f"Enter {code} on https://github.com/login/device", file=sys.stderr, flush=True))
+            save_profile(name, service, credential=credential)
+            print(json.dumps({"status": "ok"}))
+            return 0
+        if args.command == "add":
+            credential = None
+            if args.service in SCOPES or args.service == "Google APIs":
+                credential = google_login(args.oauth_client, args.scopes or SCOPES.get(args.service, ""))
+            save_profile(args.name, args.service, args.target, credential)
+            print(json.dumps({"status": "ok"}))
+            return 0
+        if args.command == "api":
+            result = run(args.name, args.method, endpoint=args.endpoint,
+                         body=args.body, content_type=args.content_type)
+        elif args.command == "eleven":
+            result = run(args.name, " ".join(args.operation), body=args.body, eleven=True, params=args.params)
+        else:
+            result = run(args.name, args.action, remote=args.remote, body=args.body)
+        print(json.dumps({"job": result["job"], "status": result["status"]}))
+        return 0 if result["status"] == "ok" else 1
+    except RelayError as exc:
+        print(json.dumps({"status": "failed", "detail": str(exc)}))
+        return 1
+    except (OSError, ValueError, KeyError, http.client.HTTPException, sqlite3.Error, subprocess.TimeoutExpired):
+        print(json.dumps({"status": "failed", "detail": "Could not complete the operation."}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
