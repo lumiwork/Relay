@@ -9,7 +9,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from relay import (
-    GOOGLE_PROFILES, METHODS, SCOPES, SERVICES, TRANSFERS, eleven_browser_profile, google_login, jobs, profiles,
+    GOOGLE_PROFILES, METHODS, SCOPES, SERVICES, TRANSFERS, eleven_browser_profile, google_login, jobs,
+    launch_console, profiles,
     remove_profile, run, save_profile, set_ssh_password, ssh_password_profile, ssh_terminal,
 )
 from browser_login import sign_in
@@ -23,7 +24,7 @@ MUTED = "#b0bdb6"
 ACCENT = "#9cc9b8"
 FONT = ("Segoe UI", 10)
 ASSETS = Path(__file__).with_name("assets")
-ICONS = ("ssh", "gmail", "googledrive", "google", "github", "elevenlabs")
+ICONS = ("ssh", "gmail", "googledrive", "google", "github", "elevenlabs", "slack", "notion", "dropbox")
 
 
 def powershell_path(path):
@@ -48,6 +49,9 @@ Relay capabilities:
 - Google: Gmail, Drive, Calendar, Docs, Sheets, Slides, and other configured Google APIs. Use `api PROFILE METHOD /relative/api/path` with the provider's documented endpoints and the profile's granted permissions.
 - GitHub: Use `api PROFILE METHOD /relative/api/path` for authorized REST and GraphQL operations.
 - ElevenLabs: Use `eleven PROFILE RESOURCE OPERATION` for browser-connected profiles, for example `eleven elevenlabs voices search`. Use `--body FILE` for a JSON body and `--params FILE` for path or query parameters.
+- Slack: Use `api PROFILE POST /api/METHOD` with the Slack Web API method and an optional JSON file.
+- Notion: Use `notion PROFILE list` to discover tools, then `notion PROFILE TOOL --body FILE`.
+- Dropbox: Use `dropbox PROFILE ACTION /remote/path` for list, upload, download, mkdir, copy, or move.
 - SSH: Use `ssh PROFILE` to open an interactive shell with a password I preset in Relay. I verify new host fingerprints and set or update the saved password locally. Existing SFTP profiles can list, create directories, upload, and download via `sftp PROFILE ACTION /remote/path`.
 
 Put request bodies or upload files in %LOCALAPPDATA%\\Relay\\Transfers and pass the filename with `--body`. For binary API requests, add `--content-type` if the endpoint requires it. Use `api --help`, `eleven --help`, or `sftp --help` to check the syntax.
@@ -55,6 +59,8 @@ Put request bodies or upload files in %LOCALAPPDATA%\\Relay\\Transfers and pass 
 Actions return a status and job ID. Results are saved locally under %LOCALAPPDATA%\\Relay\\Transfers\\<job-id>\\result. Use `activity` for job status and diagnostics. Read a result only when I ask you to inspect it.
 
 I complete provider sign-in and consent in the browser. Use `google CONNECTOR` for Google or `login github` / `login elevenlabs` when I ask to connect an account. Never ask me to paste passwords, tokens, or keys into chat. Carry out only the actions I request, using the appropriate saved profile.
+
+For file templates, use `variables list` to see labels and UUIDs. Use `variables redact FILE` to swap saved values for UUIDs before editing. Use `variables render FILE` only when I ask for a file with the real values. Rendered files contain plaintext. Avoid opening or sharing a rendered file unless I request it.
 """
 
 
@@ -208,9 +214,9 @@ def launch():
             return
         window, content = dialog(f"Connect {service}")
         is_google = service in SCOPES or service == "Google APIs"
-        provider_login = service in ("GitHub", "ElevenLabs")
+        provider_login = service in ("GitHub", "ElevenLabs", "Slack", "Notion", "Dropbox")
         default_name = {"Gmail": "gmail", "Google Drive": "drive", "Google APIs": "calendar",
-                        "GitHub": "github", "ElevenLabs": "elevenlabs"}
+                        **{item: item.lower() for item in ("GitHub", "ElevenLabs", "Slack", "Notion", "Dropbox")}}
         name = field(content, "Profile name", default_name.get(service, ""))
         target = field(content, "Google API hostname", "calendar.googleapis.com") if service == "Google APIs" else None
         scope_default = SCOPES.get(service, GOOGLE_PROFILES["calendar"][2])
@@ -242,6 +248,9 @@ def launch():
                 saved = None
                 if is_google:
                     saved = google_login(None, scope_text)
+                elif service == "Notion":
+                    from notion_connection import sign_in as notion_sign_in
+                    saved = notion_sign_in()
                 elif provider_login:
                     def show_code(code):
                         results.put((status.set, (f"Enter {code} on github.com/login/device",)))
@@ -250,6 +259,10 @@ def launch():
 
             window.destroy()
             status.set(f"Connecting {profile_name}…")
+            if service in ("Slack", "Dropbox"):
+                background(lambda: launch_console("login", service.lower(), "--name", profile_name),
+                           lambda _: status.set("Finish sign-in in the terminal, then click Refresh."))
+                return
 
             def saved(_):
                 status.set(f"Added {profile_name}.")
@@ -306,20 +319,32 @@ def launch():
         name, service, _ = profile_table.item(selection[0], "values")
         is_ssh = service == "SSH"
         is_eleven = service == "ElevenLabs" and eleven_browser_profile(name)
+        is_notion = service == "Notion"
+        is_dropbox = service == "Dropbox"
         window, content = dialog(f"Run action · {name}")
-        values = ("list", "download", "upload", "mkdir") if is_ssh else METHODS
+        values = {
+            "SSH": ("list", "download", "upload", "mkdir"),
+            "Dropbox": ("list", "download", "upload", "mkdir", "copy", "move"),
+        }.get(service, METHODS)
         operation = tk.StringVar(value=values[0])
         if is_eleven:
             operation = field(content, "Resource and operation", "voices search")
             destination = None
+        elif is_notion:
+            operation = field(content, "Notion tool", "list")
+            destination = None
         else:
-            label(content, "Action" if is_ssh else "HTTP method", 10, MUTED).pack(fill="x")
+            label(content, "Action" if is_ssh or is_dropbox else "HTTP method", 10, MUTED).pack(fill="x")
             ttk.Combobox(content, textvariable=operation, values=values, state="readonly").pack(fill="x", pady=4)
-            destination = field(content, "Absolute remote path" if is_ssh else "Relative API path",
-                                "/" if is_ssh else "")
+            destination = field(content, "Absolute remote path" if is_ssh or is_dropbox else "Relative API path",
+                                "/" if is_ssh or is_dropbox else "/api/auth.test" if service == "Slack" else "")
+            if service == "Slack":
+                operation.set("POST")
         local = field(content, "Input filename in Transfers (for upload or request body)")
-        parameters = field(content, "Parameters JSON filename in Transfers (optional)") if is_eleven else None
-        mime = None if is_ssh or is_eleven else field(content, "Content type (optional)")
+        parameters = field(content, "Parameters JSON filename in Transfers (optional)") if is_eleven else (
+            field(content, "Destination path for Dropbox copy or move") if is_dropbox else None
+        )
+        mime = None if is_ssh or is_eleven or is_notion or is_dropbox else field(content, "Content type (optional)")
 
         def submit():
             verb = operation.get().strip()
@@ -336,7 +361,8 @@ def launch():
                 activity.selection_set(result["job"])
 
             background(lambda: run(name, verb, endpoint=path, remote=path, body=body,
-                                   content_type=content_type, eleven=is_eleven, params=params), completed)
+                                   content_type=content_type, eleven=is_eleven, params=params,
+                                   connector=service if is_notion or is_dropbox else None), completed)
 
         button(content, "Run", submit, True).pack(anchor="e", pady=(18, 0))
 

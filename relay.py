@@ -35,7 +35,11 @@ SERVICES = {
     "Google APIs": ("Google OAuth", ""),
     "GitHub": ("Browser sign-in", "api.github.com"),
     "ElevenLabs": ("Browser sign-in", "api.elevenlabs.io"),
+    "Slack": ("Workspace sign-in", "slack.com"),
+    "Notion": ("Browser sign-in", "mcp.notion.com"),
+    "Dropbox": ("Browser sign-in", "api.dropboxapi.com"),
 }
+WORKSPACE_PROVIDERS = {"slack": "Slack", "notion": "Notion", "dropbox": "Dropbox"}
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
 SCOPES = {
     "Gmail": "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send",
@@ -65,6 +69,8 @@ def database():
             (name TEXT PRIMARY KEY, service TEXT, target TEXT, secret BLOB)""")
         db.execute("""CREATE TABLE IF NOT EXISTS jobs
             (id TEXT PRIMARY KEY, profile TEXT, action TEXT, created TEXT, status TEXT, detail TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS variables
+            (uuid TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, secret BLOB NOT NULL)""")
         yield db
 
 
@@ -199,14 +205,7 @@ def ssh_terminal(name, new_window=False):
     if not connection.get("password"):
         raise RelayError("Set an SSH password before connecting. Use ssh-password PROFILE for a direct SSH profile.")
     if new_window:
-        launcher = Path(sys.executable)
-        if getattr(sys, "frozen", False):
-            argv = [str(launcher.with_name("relay.exe"))]
-        else:
-            if launcher.name.lower() == "pythonw.exe":
-                launcher = launcher.with_name("python.exe")
-            argv = [str(launcher), __file__]
-        subprocess.Popen([*argv, "ssh", name], creationflags=subprocess.CREATE_NEW_CONSOLE)
+        launch_console("ssh", name)
         return 0
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RelayError("Open SSH in an interactive terminal.")
@@ -214,10 +213,27 @@ def ssh_terminal(name, new_window=False):
     return open_session(profile["target"], connection)
 
 
+def launch_console(*args):
+    launcher = Path(sys.executable)
+    if getattr(sys, "frozen", False):
+        argv = [str(launcher.with_name("relay.exe"))]
+    else:
+        if launcher.name.lower() == "pythonw.exe":
+            launcher = launcher.with_name("python.exe")
+        argv = [str(launcher), __file__]
+    subprocess.Popen([*argv, *args], creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
 def read_ssh_password():
     if not sys.stdin.isatty():
         raise RelayError("Set the password from an interactive terminal or the desktop app.")
     return getpass("SSH password: ")
+
+
+def read_secret():
+    if not sys.stdin.isatty():
+        raise RelayError("Create variables from an interactive terminal.")
+    return getpass("Variable value: ")
 
 
 def google_login(client_file, scopes):
@@ -273,6 +289,11 @@ def google_login(client_file, scopes):
 
 
 def transfer_file(name):
+    if name and re.fullmatch(r"[0-9a-f]{32}/result", name):
+        path = TRANSFERS / name
+        if path.is_file() and path.resolve() == TRANSFERS.resolve() / name:
+            return path
+        raise RelayError("The job result is unavailable.")
     if not name or not re.fullmatch(r"[\w.-]+", name) or name in (".", ".."):
         raise RelayError("Choose a single filename from the Transfers folder.")
     path = TRANSFERS / name
@@ -290,7 +311,14 @@ def api(profile, method, endpoint, body, content_type, destination):
     credential = json.loads(protect(profile["secret"], False))
     service = profile["service"]
     headers = {"User-Agent": "Relay/1.0", "Accept": "*/*"}
-    if service == "ElevenLabs":
+    if service == "Slack":
+        from workspace_connections import slack_token, valid_slack_path
+        if not valid_slack_path(parsed.path) or parsed.path.startswith("/api/oauth."):
+            raise RelayError("Enter a Slack Web API path such as /api/auth.test.")
+        headers["Authorization"] = "Bearer " + slack_token(credential)
+    elif service in ("Notion", "Dropbox"):
+        raise RelayError(f"Use the {service.lower()} command for this profile.")
+    elif service == "ElevenLabs":
         if isinstance(credential, dict):
             raise RelayError("Use the eleven command for ElevenLabs browser profiles.")
         headers["xi-api-key"] = credential
@@ -319,7 +347,18 @@ def api(profile, method, endpoint, body, content_type, destination):
         if not 200 <= response.status < 300:
             raise RelayError(f"The API returned HTTP {response.status}.")
         with destination.open("xb") as output:
-            shutil.copyfileobj(response, output)
+            if service == "Slack":
+                data = response.read(20_000_001)
+                if len(data) > 20_000_000:
+                    raise RelayError("Slack returned an oversized response.")
+                result = json.loads(data)
+                if not result.get("ok"):
+                    error = result.get("error", "")
+                    detail = error if re.fullmatch(r"[a-z_]{1,64}", error) else "request_failed"
+                    raise RelayError(f"Slack reported {detail}.")
+                output.write(data)
+            else:
+                shutil.copyfileobj(response, output)
         return f"HTTP {response.status}"
     finally:
         conn.close()
@@ -370,7 +409,8 @@ def sftp(profile, action, remote, body, destination):
     return "SFTP completed"
 
 
-def run(name, action, *, endpoint="", remote="", body=None, content_type=None, eleven=False, params=None):
+def run(name, action, *, endpoint="", remote="", body=None, content_type=None, eleven=False, params=None,
+        connector=None):
     TRANSFERS.mkdir(parents=True, exist_ok=True)
     with database() as db:
         profile = db.execute("SELECT * FROM profiles WHERE name = ?", (name,)).fetchone()
@@ -383,7 +423,24 @@ def run(name, action, *, endpoint="", remote="", body=None, content_type=None, e
         db.execute("INSERT INTO jobs VALUES (?, ?, ?, datetime('now'), ?, ?)",
                    (job, name, action, "running", ""))
     try:
-        if eleven:
+        if connector in ("Notion", "Dropbox"):
+            if profile["service"] != connector:
+                raise RelayError(f"Select a {connector} profile.")
+            credential = json.loads(protect(profile["secret"], False))
+            if connector == "Dropbox":
+                from workspace_connections import dropbox_operation
+                detail = dropbox_operation(credential, action, remote, body, params, destination)
+            else:
+                from notion_connection import operation
+
+                def update(tokens):
+                    encrypted = protect(json.dumps(tokens).encode(), True)
+                    with database() as db:
+                        db.execute("UPDATE profiles SET secret = ? WHERE name = ? AND secret = ?",
+                                   (encrypted, name, profile["secret"]))
+
+                detail = operation(credential, action, body, destination, update)
+        elif eleven:
             if profile["service"] != "ElevenLabs":
                 raise RelayError("Select an ElevenLabs profile.")
             from browser_login import eleven_action
@@ -414,6 +471,12 @@ def main():
     sub.add_parser("desktop")
     sub.add_parser("profiles")
     sub.add_parser("activity")
+    variable = sub.add_parser("variables", help="Save local values and substitute UUIDs in files")
+    variable_commands = variable.add_subparsers(dest="variable_action", required=True)
+    variable_commands.add_parser("create", help="Save an encrypted value and return its UUID").add_argument("name")
+    variable_commands.add_parser("list", help="List variable names and UUIDs")
+    variable_commands.add_parser("render", help="Substitute saved values for their UUIDs").add_argument("file")
+    variable_commands.add_parser("redact", aliases=["encrypt"], help="Replace saved values with UUIDs").add_argument("file")
     ssh_add = sub.add_parser("ssh-add", help="Save the address, username, and password for an SSH connection")
     ssh_add.add_argument("name")
     ssh_add.add_argument("address", help="Server hostname or IP address")
@@ -427,14 +490,24 @@ def main():
     google.add_argument("connector", choices=GOOGLE_PROFILES)
     google.add_argument("--name", help="Choose a profile name (defaults to the connector)")
     google.add_argument("--scopes", help="Override the connector's default OAuth scopes")
-    login = sub.add_parser("login", help="Sign in to GitHub or ElevenLabs in your browser")
-    login.add_argument("provider", choices=("github", "elevenlabs"))
+    login = sub.add_parser("login", help="Sign in to a connected service")
+    login.add_argument("provider", choices=("github", "elevenlabs", *WORKSPACE_PROVIDERS))
     login.add_argument("--name", help="Choose a profile name (defaults to the provider)")
     eleven = sub.add_parser("eleven", help="Run an ElevenLabs command using browser sign-in")
     eleven.add_argument("name", help="Saved ElevenLabs profile")
     eleven.add_argument("operation", nargs="+", help="Resource and operation, for example voices search")
     eleven.add_argument("--body", help="JSON input filename in Transfers")
     eleven.add_argument("--params", help="JSON filename in Transfers for required path or query parameters")
+    notion = sub.add_parser("notion", help="List or call the tools available in your Notion workspace")
+    notion.add_argument("name", help="Saved Notion profile")
+    notion.add_argument("tool", nargs="?", default="list", help="Notion tool name (defaults to list)")
+    notion.add_argument("--body", help="JSON arguments filename in Transfers")
+    dropbox = sub.add_parser("dropbox", help="Run a Dropbox file operation")
+    dropbox.add_argument("name", help="Saved Dropbox profile")
+    dropbox.add_argument("operation", choices=("list", "upload", "download", "mkdir", "copy", "move"))
+    dropbox.add_argument("remote", help="Absolute Dropbox path")
+    dropbox.add_argument("--body", help="Input filename in Transfers for uploads")
+    dropbox.add_argument("--to", help="Dropbox destination for copy or move")
     add = sub.add_parser("add", help="Set up a connection interactively")
     add.add_argument("service", choices=SERVICES)
     add.add_argument("name")
@@ -464,6 +537,16 @@ def main():
         if args.command == "activity":
             print(json.dumps(jobs()))
             return 0
+        if args.command == "variables":
+            from variables import create, listing, substitute
+            if args.variable_action == "create":
+                result = create(args.name, read_secret())
+            elif args.variable_action == "list":
+                result = listing()
+            else:
+                result = substitute(args.file, "render" if args.variable_action == "render" else "redact")
+            print(json.dumps(result))
+            return 0
         if args.command == "ssh-add":
             ssh_password_profile(args.name, args.address, args.username, args.port, password=read_ssh_password())
             print(json.dumps({"status": "ok"}))
@@ -483,20 +566,35 @@ def main():
             save_profile(name, service, target, credential)
             print(json.dumps({"status": "ok"}))
             return 0
-        if args.command == "login" or (args.command == "add" and args.service in ("GitHub", "ElevenLabs")):
+        login_services = {"github": "GitHub", "elevenlabs": "ElevenLabs", **WORKSPACE_PROVIDERS}
+        if args.command == "login" or (args.command == "add" and args.service in login_services.values()):
             from browser_login import sign_in
             if args.command == "login":
                 name = args.name or args.provider
-                service = {"github": "GitHub", "elevenlabs": "ElevenLabs"}[args.provider]
+                service = login_services[args.provider]
             else:
                 name, service = args.name, args.service
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
                 raise RelayError("Enter a valid profile name.")
-            if any(profile["name"] == name for profile in profiles()):
+            existing = next((profile for profile in profiles() if profile["name"] == name), None)
+            reconnect_slack = existing and existing["service"] == service == "Slack"
+            if existing and not reconnect_slack:
                 raise RelayError("That profile name already exists. Choose another with --name or remove it in Relay.")
-            credential = sign_in(service, lambda code: print(
-                f"Enter {code} on https://github.com/login/device", file=sys.stderr, flush=True))
-            save_profile(name, service, credential=credential)
+            if service == "Notion":
+                from notion_connection import sign_in as notion_sign_in
+                credential = notion_sign_in()
+            elif service in ("Slack", "Dropbox"):
+                from workspace_connections import sign_in as workspace_sign_in
+                credential = workspace_sign_in(service)
+            else:
+                credential = sign_in(service, lambda code: print(
+                    f"Enter {code} on https://github.com/login/device", file=sys.stderr, flush=True))
+            if reconnect_slack:
+                with database() as db:
+                    db.execute("UPDATE profiles SET secret = ? WHERE name = ? AND service = 'Slack'",
+                               (protect(json.dumps(credential).encode(), True), name))
+            else:
+                save_profile(name, service, credential=credential)
             print(json.dumps({"status": "ok"}))
             return 0
         if args.command == "add":
@@ -511,6 +609,11 @@ def main():
                          body=args.body, content_type=args.content_type)
         elif args.command == "eleven":
             result = run(args.name, " ".join(args.operation), body=args.body, eleven=True, params=args.params)
+        elif args.command == "notion":
+            result = run(args.name, args.tool, body=args.body, connector="Notion")
+        elif args.command == "dropbox":
+            result = run(args.name, args.operation, remote=args.remote, body=args.body,
+                         params=args.to, connector="Dropbox")
         else:
             result = run(args.name, args.action, remote=args.remote, body=args.body)
         print(json.dumps({"job": result["job"], "status": result["status"]}))

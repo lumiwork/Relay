@@ -8,7 +8,7 @@ Feel free to use in any case
 
 - Windows with Python 3 and Tk for running from source.
 - Windows OpenSSH Client for legacy SFTP profiles.
-- The official [GitHub CLI](https://github.com/cli/cli/releases) and [ElevenLabs CLI](https://github.com/elevenlabs/cli/releases) Windows binaries for those connectors. Place them in `vendor/` as `gh.exe` and `elevenlabs.exe`. Place the official [PuTTY Plink](https://www.chiark.greenend.org.uk/~sgtatham/putty/latest.html) binary in the same folder as `plink.exe`.
+- Optional Windows helpers in `vendor/`: [GitHub CLI](https://github.com/cli/cli/releases) as `gh.exe`, [ElevenLabs CLI](https://github.com/elevenlabs/cli/releases) as `elevenlabs.exe`, [PuTTY Plink](https://www.chiark.greenend.org.uk/~sgtatham/putty/latest.html) as `plink.exe`, [Slack CLI](https://github.com/slackapi/slack-cli/releases) as `slack.exe`, and [Dropbox dbxcli](https://github.com/dropbox/dbxcli/releases) as `dbxcli.exe`. Legacy SFTP profiles use Windows OpenSSH Client.
 
 ## Run from source
 
@@ -58,6 +58,32 @@ python relay.py activity
 
 Actions return a job ID and status. Results are saved under `%LOCALAPPDATA%/Relay/Transfers/<job-id>/result`. Place request bodies in the Transfers folder and pass the filename with `--body`.
 
+### Slack, Notion, and Dropbox
+
+```powershell
+python relay.py login slack
+python relay.py login notion
+python relay.py login dropbox
+python relay.py api slack POST /api/auth.test
+python relay.py notion notion list
+python relay.py dropbox dropbox list /
+```
+
+Approve access using the provider's sign-in flow. Slack can require a workspace challenge and administrator approval. Dropbox's official CLI asks you to paste a one-time authorization code into its terminal. Notion opens the browser. The Slack and Dropbox helpers store their sign-in files under Relay's local `ProviderProfiles` folder.
+
+Notion tool calls accept JSON arguments with `--body`. Dropbox supports `list`, `upload`, `download`, `mkdir`, `copy`, and `move`. Provide a Transfers filename with `--body` for uploads and a Dropbox destination with `--to` for copy or move. Available calls depend on provider permissions.
+
+### Variables
+
+```powershell
+python relay.py variables create api-key
+python relay.py variables list
+python relay.py variables render template.env
+python relay.py variables redact JOB_ID/result
+```
+
+Create a variable in a terminal and enter its value at the hidden prompt. Relay encrypts the value for your Windows account and returns a UUID. Use that UUID in a UTF-8 file and put the file in Transfers. `render` substitutes saved values into a new job result. `redact` or `encrypt` swaps matching literal values for their UUIDs. The input stays intact, and the output can be passed to a later command as `JOB_ID/result`. Rendering puts plaintext in the result. Redaction replaces exact matches and is a file-editing operation rather than file encryption.
+
 ## Use Relay with an AI
 
 Open the desktop app with `.\relay.exe desktop` or `python relay.py desktop`. Click **Copy AI prompt** at the bottom and paste the result into an assistant with local terminal access. The button fills in the CLI path for your installation.
@@ -73,6 +99,11 @@ Use only the saved profile and permissions needed for the task.
 - Google Workspace and GitHub: use api PROFILE METHOD /relative/api/path.
 - ElevenLabs: use eleven PROFILE RESOURCE OPERATION. Use --body FILE for JSON
   input and --params FILE for path or query parameters.
+- Slack: use api PROFILE POST /api/METHOD.
+- Notion: use notion PROFILE list to discover workspace tools.
+- Dropbox: use dropbox PROFILE ACTION /remote/path.
+- Files with variables: use variables redact FILE before editing and render
+  only when I ask for plaintext.
 - SSH: use ssh PROFILE to open an interactive OpenSSH shell. I verify new host fingerprints and
   preset the password in Relay before connecting. Existing SFTP profiles support list,
   mkdir, upload, and download.
@@ -87,7 +118,7 @@ I complete browser sign-in and consent. Keep passwords, tokens, and keys out of 
 
 ## Build one Windows executable
 
-Populate `vendor/` with the three official helper executables. In PowerShell, run:
+Populate `vendor/` with the official helpers you want to bundle. In PowerShell, run:
 
 ```powershell
 python -m pip install pyinstaller
