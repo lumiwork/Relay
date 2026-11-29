@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import sys
 from threading import Thread
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -23,6 +24,38 @@ ACCENT = "#9cc9b8"
 FONT = ("Segoe UI", 10)
 ASSETS = Path(__file__).with_name("assets")
 ICONS = ("ssh", "gmail", "googledrive", "google", "github", "elevenlabs")
+
+
+def powershell_path(path):
+    return "'" + str(path).replace("'", "''") + "'"
+
+
+def assistant_prompt():
+    executable = Path(sys.executable)
+    if getattr(sys, "frozen", False):
+        command = "& " + powershell_path(executable.with_name("relay.exe"))
+    else:
+        if executable.name.lower() == "pythonw.exe":
+            executable = executable.with_name("python.exe")
+        command = f"& {powershell_path(executable)} {powershell_path(Path(__file__).with_name('relay.py'))}"
+    return f"""Use Relay on this Windows PC when I ask you to work with a connected account.
+
+Run these in PowerShell to discover the installed commands and saved profile names:
+{command} --help
+{command} profiles
+
+Relay capabilities:
+- Google: Gmail, Drive, Calendar, Docs, Sheets, Slides, and other configured Google APIs. Use `api PROFILE METHOD /relative/api/path` with the provider's documented endpoints and the profile's granted permissions.
+- GitHub: Use `api PROFILE METHOD /relative/api/path` for authorized REST and GraphQL operations.
+- ElevenLabs: Use `eleven PROFILE RESOURCE OPERATION` for browser-connected profiles, for example `eleven elevenlabs voices search`. Use `--body FILE` for a JSON body and `--params FILE` for path or query parameters.
+- SSH: Use `ssh PROFILE` to open a real interactive OpenSSH shell. I enter the password and verify the host fingerprint. Existing SFTP profiles can also list, create directories, upload, and download via `sftp PROFILE ACTION /remote/path`.
+
+Put request bodies or upload files in %LOCALAPPDATA%\\Relay\\Transfers and pass the filename with `--body`. For binary API requests, add `--content-type` if the endpoint requires it. Use `api --help`, `eleven --help`, or `sftp --help` to check the syntax.
+
+Actions return a status and job ID. Results are saved locally under %LOCALAPPDATA%\\Relay\\Transfers\\<job-id>\\result. Use `activity` for job status and diagnostics. Read a result only when I ask you to inspect it.
+
+I complete provider sign-in and consent in the browser. Use `google CONNECTOR` for Google or `login github` / `login elevenlabs` when I ask to connect an account. Never ask me to paste passwords, tokens, or keys into chat. Carry out only the actions I request, using the appropriate saved profile.
+"""
 
 
 def launch():
@@ -92,8 +125,17 @@ def launch():
     main.pack(side="right", expand=True, fill="both", padx=34, pady=24)
     label(rail, "CONNECTORS", 9, MUTED, PANEL).pack(fill="x", padx=20, pady=(25, 10))
     status = tk.StringVar(value="Select a connector to add a profile.")
-    feedback = tk.Label(main, textvariable=status, fg=ACCENT, bg=BG, font=FONT, anchor="w")
-    feedback.pack(side="bottom", fill="x", pady=(9, 0))
+    footer = tk.Frame(main, bg=BG)
+    footer.pack(side="bottom", fill="x", pady=(9, 0))
+    feedback = tk.Label(footer, textvariable=status, fg=ACCENT, bg=BG, font=FONT, anchor="w")
+    feedback.pack(side="left", fill="x", expand=True)
+
+    def copy_prompt():
+        root.clipboard_clear()
+        root.clipboard_append(assistant_prompt())
+        status.set("AI prompt copied.")
+
+    button(footer, "Copy AI prompt", copy_prompt).pack(side="right", padx=(8, 0))
 
     style = ttk.Style(root)
     style.theme_use("clam")
