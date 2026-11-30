@@ -38,7 +38,12 @@ SERVICES = {
     "Slack": ("Workspace sign-in", "slack.com"),
     "Notion": ("Browser sign-in", "mcp.notion.com"),
     "Dropbox": ("Browser sign-in", "api.dropboxapi.com"),
+    "Netlify": ("API token", "api.netlify.com"),
+    "Cloudflare": ("API token", "api.cloudflare.com"),
+    "Hugging Face": ("API token", "huggingface.co"),
+    "Supabase": ("API token", "api.supabase.com"),
 }
+TOKEN_PROVIDERS = ("Netlify", "Cloudflare", "Hugging Face", "Supabase")
 WORKSPACE_PROVIDERS = {"slack": "Slack", "notion": "Notion", "dropbox": "Dropbox"}
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
 SCOPES = {
@@ -311,7 +316,9 @@ def api(profile, method, endpoint, body, content_type, destination):
     credential = json.loads(protect(profile["secret"], False))
     service = profile["service"]
     headers = {"User-Agent": "Relay/1.0", "Accept": "*/*"}
-    if service == "Slack":
+    if service in TOKEN_PROVIDERS:
+        headers["Authorization"] = "Bearer " + credential
+    elif service == "Slack":
         from workspace_connections import slack_token, valid_slack_path
         if not valid_slack_path(parsed.path) or parsed.path.startswith("/api/oauth."):
             raise RelayError("Enter a Slack Web API path such as /api/auth.test.")
@@ -471,6 +478,10 @@ def main():
     sub.add_parser("desktop")
     sub.add_parser("profiles")
     sub.add_parser("activity")
+    publish = sub.add_parser("web-publish", help="Serve a local website with the PegasusAI prompt panel")
+    publish.add_argument("path", help="Site directory or HTML file")
+    publish.add_argument("--port", type=int, default=0, help="Loopback port (default: choose an available port)")
+    publish.add_argument("--no-browser", action="store_true")
     variable = sub.add_parser("variables", help="Save local values and substitute UUIDs in files")
     variable_commands = variable.add_subparsers(dest="variable_action", required=True)
     variable_commands.add_parser("create", help="Save an encrypted value and return its UUID").add_argument("name")
@@ -527,6 +538,19 @@ def main():
     file.add_argument("--body", help="Input filename in Transfers for upload")
     args = parser.parse_args()
     try:
+        if args.command == "web-publish":
+            from web_publish import serve
+            serve(args.path, args.port, not args.no_browser)
+            return 0
+        if args.command == "add" and args.service in TOKEN_PROVIDERS:
+            if not sys.stdin.isatty():
+                raise RelayError("Add the API token from an interactive terminal or the desktop app.")
+            credential = getpass(f"{args.service} API token: ").strip()
+            if not credential or any(c.isspace() for c in credential):
+                raise RelayError("Enter a valid API token.")
+            save_profile(args.name, args.service, credential=credential)
+            print(json.dumps({"status": "ok"}))
+            return 0
         if args.command == "desktop":
             from desktop import launch
             launch()

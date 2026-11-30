@@ -116,6 +116,10 @@ I complete browser sign-in and consent. Keep passwords, tokens, and keys out of 
 ```
 
 
+## Web Publish
+
+Preview a static site locally with the PegasusAI prompt panel, or connect Netlify, Cloudflare, Hugging Face, and Supabase. See [Web Publish and hosting setup](WEB-PUBLISH.md).
+
 ## Build one Windows executable
 
 Populate `vendor/` with the official helpers you want to bundle. In PowerShell, run:

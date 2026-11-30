@@ -6,10 +6,10 @@ from queue import Empty, Queue
 import sys
 from threading import Thread
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from relay import (
-    GOOGLE_PROFILES, METHODS, SCOPES, SERVICES, TRANSFERS, eleven_browser_profile, google_login, jobs,
+    GOOGLE_PROFILES, METHODS, SCOPES, SERVICES, TOKEN_PROVIDERS, TRANSFERS, eleven_browser_profile, google_login, jobs,
     launch_console, profiles,
     remove_profile, run, save_profile, set_ssh_password, ssh_password_profile, ssh_terminal,
 )
@@ -52,6 +52,8 @@ Relay capabilities:
 - Slack: Use `api PROFILE POST /api/METHOD` with the Slack Web API method and an optional JSON file.
 - Notion: Use `notion PROFILE list` to discover tools, then `notion PROFILE TOOL --body FILE`.
 - Dropbox: Use `dropbox PROFILE ACTION /remote/path` for list, upload, download, mkdir, copy, or move.
+- Netlify, Cloudflare, Hugging Face, Supabase: Use `api PROFILE METHOD /relative/api/path` with the provider's documented endpoint.
+- Web Publish: Use `web-publish PATH` to preview an HTML file or site directory locally with the PegasusAI prompt panel.
 - SSH: Use `ssh PROFILE` to open an interactive shell with a password I preset in Relay. I verify new host fingerprints and set or update the saved password locally. Existing SFTP profiles can list, create directories, upload, and download via `sftp PROFILE ACTION /remote/path`.
 
 Put request bodies or upload files in %LOCALAPPDATA%\\Relay\\Transfers and pass the filename with `--body`. For binary API requests, add `--content-type` if the endpoint requires it. Use `api --help`, `eleven --help`, or `sftp --help` to check the syntax.
@@ -143,6 +145,15 @@ def launch():
 
     button(footer, "Copy AI prompt", copy_prompt).pack(side="right", padx=(8, 0))
 
+    def open_web_publish():
+        site = filedialog.askopenfilename(parent=root, title="Select a website entry file",
+                                          filetypes=[("HTML", "*.html *.htm")])
+        if site:
+            background(lambda: launch_console("web-publish", site),
+                       lambda _: status.set("Started Web Publish."))
+
+    button(footer, "Web Publish", open_web_publish).pack(side="right", padx=(8, 0))
+
     style = ttk.Style(root)
     style.theme_use("clam")
     style.configure("Treeview", background=PANEL, foreground=INK, fieldbackground=PANEL,
@@ -218,6 +229,7 @@ def launch():
         default_name = {"Gmail": "gmail", "Google Drive": "drive", "Google APIs": "calendar",
                         **{item: item.lower() for item in ("GitHub", "ElevenLabs", "Slack", "Notion", "Dropbox")}}
         name = field(content, "Profile name", default_name.get(service, ""))
+        token_field = field(content, "API token", secret=True) if service in TOKEN_PROVIDERS else None
         target = field(content, "Google API hostname", "calendar.googleapis.com") if service == "Google APIs" else None
         scope_default = SCOPES.get(service, GOOGLE_PROFILES["calendar"][2])
         scopes = field(content, "OAuth scopes (space-separated)", scope_default) if is_google else None
@@ -237,7 +249,10 @@ def launch():
             profile_name = name.get().strip()
             host = target.get().strip() if target else ""
             scope_text = scopes.get() if scopes else ""
-            if not profile_name or (is_google and not scope_text.strip()):
+            token = token_field.get().strip() if token_field else None
+            if not profile_name or (is_google and not scope_text.strip()) or (
+                token_field and (not token or any(c.isspace() for c in token))
+            ):
                 messagebox.showerror("Relay", "Complete the profile fields.", parent=window)
                 return
             if any(profile["name"] == profile_name for profile in profiles()):
@@ -245,7 +260,7 @@ def launch():
                 return
 
             def task():
-                saved = None
+                saved = token
                 if is_google:
                     saved = google_login(None, scope_text)
                 elif service == "Notion":
@@ -277,6 +292,7 @@ def launch():
                         anchor="w", command=lambda service=service: add(service),
                         relief="flat", borderwidth=0, bg=PANEL, fg=INK, activebackground=LINE,
                         activeforeground=INK, cursor="hand2", font=FONT, padx=12, pady=9)
+        nav.configure(pady=6)
         nav.pack(fill="x", padx=8)
     label(rail, "OpenSSH · Browser sign-in", 9, MUTED, PANEL).pack(side="bottom", padx=16, pady=18)
 
